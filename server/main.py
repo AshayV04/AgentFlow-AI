@@ -1,0 +1,189 @@
+from contextlib import asynccontextmanager
+from typing import Annotated, List
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi_mcp import FastApiMCP
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .database import get_db, async_engine
+from .models import Base
+from .schemas import (
+    ShoppingListCreate, ShoppingListResponse, ShoppingListUpdate, ShoppingListWithItems,
+    ShoppingItemCreate, ShoppingItemResponse, ShoppingItemUpdate,
+    PriceLookupResponse, RecipeSuggestionsResponse, CategorizationResponse
+)
+from .crud import (
+    create_shopping_list, get_shopping_list, get_shopping_lists, update_shopping_list, delete_shopping_list,
+    create_shopping_item, get_shopping_item, get_shopping_items, update_shopping_item, delete_shopping_item, toggle_item_completion
+)
+from .tools import lookup_price, suggest_recipes, categorize_items
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Function that handles startup and shutdown events.
+    """
+    yield
+    await async_engine.dispose()
+        
+app = FastAPI(description="REST api for managing shopping lists.", lifespan=lifespan)
+
+db_dependency = Annotated[AsyncSession, Depends(get_db)]
+
+@app.post("/shopping-lists/", response_model=ShoppingListResponse, operation_id="create_shopping_list", summary="Create a new shopping list")
+async def create_list(shopping_list: ShoppingListCreate, db: db_dependency):
+    """Create a new shopping list with the given name and description."""
+    return await create_shopping_list(db=db, shopping_list=shopping_list)
+
+@app.get("/shopping-lists/", response_model=List[ShoppingListResponse], operation_id="get_shopping_lists", summary="Get all shopping lists")
+async def read_lists(db: db_dependency,skip: int = 0, limit: int = 100):
+    """Retrieve all shopping lists with optional pagination."""
+    shopping_lists = await get_shopping_lists(db, skip=skip, limit=limit)
+    return shopping_lists
+
+@app.get("/shopping-lists/{shopping_list_id}", response_model=ShoppingListWithItems, operation_id="get_shopping_list", summary="Get a specific shopping list with items")
+async def read_list(shopping_list_id: int, db: db_dependency):
+    """Retrieve a specific shopping list by ID along with all its items."""
+    db_shopping_list = await get_shopping_list(db, shopping_list_id=shopping_list_id)
+    if db_shopping_list is None:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    return db_shopping_list
+
+@app.put("/shopping-lists/{shopping_list_id}", response_model=ShoppingListResponse, operation_id="update_shopping_list", summary="Update a shopping list")
+async def update_list(shopping_list_id: int, shopping_list: ShoppingListUpdate, db: db_dependency):
+    """Update an existing shopping list's name and/or description."""
+    db_shopping_list = await update_shopping_list(db, shopping_list_id=shopping_list_id, shopping_list=shopping_list)
+    if db_shopping_list is None:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    return db_shopping_list
+
+@app.delete("/shopping-lists/{shopping_list_id}", operation_id="delete_shopping_list", summary="Delete a shopping list")
+async def delete_list(shopping_list_id: int, db: db_dependency):
+    """Delete a shopping list and all its items."""
+    success = await delete_shopping_list(db, shopping_list_id=shopping_list_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    return {"message": "Shopping list deleted successfully"}
+
+@app.post("/shopping-items/", response_model=ShoppingItemResponse, operation_id="create_shopping_item", summary="Add an item to a shopping list")
+async def create_item(shopping_item: ShoppingItemCreate, db: db_dependency):
+    """Add a new item to a shopping list."""
+    shopping_list = await get_shopping_list(db, shopping_item.shopping_list_id)
+    if not shopping_list:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    return await create_shopping_item(db=db, shopping_item=shopping_item)
+
+@app.get("/shopping-items/", response_model=List[ShoppingItemResponse], operation_id="get_shopping_items", summary="Get all shopping items")
+async def read_items(db: db_dependency, skip: int = 0, limit: int = 100, shopping_list_id: int = None):
+    """Retrieve all shopping items with optional filtering by shopping list."""
+    items = await get_shopping_items(db, shopping_list_id=shopping_list_id, skip=skip, limit=limit)
+    return items
+
+@app.get("/shopping-items/{item_id}", response_model=ShoppingItemResponse, operation_id="get_shopping_item", summary="Get a specific shopping item")
+async def read_item(item_id: int, db: db_dependency):
+    """Retrieve a specific shopping item by ID."""
+    db_item = await get_shopping_item(db, item_id=item_id)
+    if db_item is None:
+        raise HTTPException(status_code=404, detail="Shopping item not found")
+    return db_item
+
+@app.put("/shopping-items/{item_id}", response_model=ShoppingItemResponse, operation_id="update_shopping_item", summary="Update a shopping item")
+async def update_item(item_id: int, shopping_item: ShoppingItemUpdate, db: db_dependency):
+    """Update an existing shopping item's details."""
+    db_item = await update_shopping_item(db, item_id=item_id, shopping_item=shopping_item)
+    if db_item is None:
+        raise HTTPException(status_code=404, detail="Shopping item not found")
+    return db_item
+
+@app.delete("/shopping-items/{item_id}", operation_id="delete_shopping_item", summary="Delete a shopping item")
+async def delete_item(item_id: int, db: db_dependency):
+    """Delete a shopping item from its list."""
+    success = await delete_shopping_item(db, item_id=item_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Shopping item not found")
+    return {"message": "Shopping item deleted successfully"}
+
+@app.patch("/shopping-items/{item_id}/toggle", response_model=ShoppingItemResponse, operation_id="toggle_item_completion", summary="Toggle item completion status")
+async def toggle_completion(item_id: int, db: db_dependency):
+    """Toggle the completion status of a shopping item (mark as completed/uncompleted)."""
+    db_item = await toggle_item_completion(db, item_id=item_id)
+    if db_item is None:
+        raise HTTPException(status_code=404, detail="Shopping item not found")
+    return db_item 
+
+# ---------------------------------------------------------------------------
+# Smart Tool Endpoints — auto-exposed as MCP tools via FastApiMCP
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/tools/price-lookup",
+    response_model=PriceLookupResponse,
+    operation_id="lookup_item_price",
+    summary="Look up product info and price guidance for a grocery item",
+    tags=["Smart Tools"],
+)
+async def price_lookup(item_name: str):
+    """
+    Look up product information for a grocery item using the Open Food Facts database.
+    Returns product name, brand, categories, and nutrition grade.
+    Actual retail prices vary by store — a price guidance note is always included.
+    """
+    return await lookup_price(item_name)
+
+
+@app.get(
+    "/tools/recipe-suggestions",
+    response_model=RecipeSuggestionsResponse,
+    operation_id="suggest_recipes_from_list",
+    summary="Suggest recipes that can be made with items in a shopping list",
+    tags=["Smart Tools"],
+)
+async def recipe_suggestions(shopping_list_id: int, db: db_dependency):
+    """
+    Suggest 3 simple recipes based on the items currently in the specified shopping list.
+    Uses AI to analyse the ingredient list and return recipe ideas with descriptions.
+    """
+    db_list = await get_shopping_list(db, shopping_list_id)
+    if db_list is None:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    item_names = [item.name for item in db_list.items]
+    if not item_names:
+        raise HTTPException(status_code=400, detail="Shopping list has no items to suggest recipes from")
+    result = await suggest_recipes(item_names, db_list.name)
+    return {
+        "shopping_list_id": shopping_list_id,
+        "items_used": result["items_used"],
+        "recipes": [result["recipes_text"]],
+    }
+
+
+@app.get(
+    "/tools/categorize-list",
+    response_model=CategorizationResponse,
+    operation_id="categorize_shopping_list",
+    summary="Auto-categorize items in a shopping list by grocery store section",
+    tags=["Smart Tools"],
+)
+async def categorize_list(shopping_list_id: int, db: db_dependency):
+    """
+    Categorize all items in the specified shopping list into standard grocery store
+    sections (Produce, Dairy & Eggs, Meat & Seafood, Bakery, Pantry, etc.).
+    Uses AI to intelligently group items — useful for planning a store trip efficiently.
+    """
+    db_list = await get_shopping_list(db, shopping_list_id)
+    if db_list is None:
+        raise HTTPException(status_code=404, detail="Shopping list not found")
+    item_names = [item.name for item in db_list.items]
+    if not item_names:
+        raise HTTPException(status_code=400, detail="Shopping list has no items to categorize")
+    result = await categorize_items(item_names)
+    return {
+        "shopping_list_id": shopping_list_id,
+        "categories": result["categories"],
+        "total_items": result["total_items"],
+    }
+
+
+# Turn FastAPI app into an MCP server - must call after route declarations:
+mcp = FastApiMCP(app)
+mcp.mount()
+mcp.setup_server()
